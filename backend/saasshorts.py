@@ -26,12 +26,9 @@ from urllib.parse import urljoin
 import httpx
 
 from config import ELEVENLABS_API_BASE, ELEVENLABS_MODEL, FAL_QUEUE_BASE, FAL_STORAGE_BASE, GEMINI_MODEL
+from hooks import draw_hook_card, is_hebrew
 
 DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
-
-
-def _is_hebrew(text: str) -> bool:
-    return any("א" <= ch <= "ת" for ch in text)
 
 
 def _gemini_text(prompt: str, gemini_key: str, purpose: str, **config) -> str:
@@ -1092,9 +1089,9 @@ def generate_tiktok_subs(audio_path: str, output_path: str, max_words: int = 3, 
 
     # Detect Hebrew from transcribed content or explicit language param
     all_text = " ".join(c["text"] for c in chunks)
-    is_hebrew = language == "he" or _is_hebrew(all_text)
+    hebrew = language == "he" or is_hebrew(all_text)
 
-    font_name = "David CLM" if is_hebrew else "Arial Black"
+    font_name = "David CLM" if hebrew else "Arial Black"
 
     # Build ASS file with TikTok style
     ass_content = f"""[Script Info]
@@ -1112,7 +1109,7 @@ Style: TikTok,{font_name},90,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
-    rtl_tag = r"{\an2}" if is_hebrew else ""
+    rtl_tag = r"{\an2}" if hebrew else ""
     for chunk in chunks:
         start = _format_ass_time(chunk["start"])
         end = _format_ass_time(chunk["end"])
@@ -1157,13 +1154,15 @@ def composite_video(
     talking_head_path: str,
     broll_clips: list[dict],
     srt_path: str,
-    hook_text: str,
     output_path: str,
+    hook_card: str | None = None,
+    hook_end: float = 0,
 ) -> str:
     """
-    Composite talking head + b-roll inserts + subtitles into final video.
+    Composite talking head + b-roll inserts + hook card + subtitles into final video.
 
     broll_clips: [{"path": "/path/to/clip.mp4", "start": 12, "end": 17}]
+    hook_card: transparent PNG shown until hook_end seconds
     """
     print("[SaaSShorts] 🎞️ Compositing final video...")
 
@@ -1180,31 +1179,6 @@ def composite_video(
         )
         sub_filter = f"subtitles='{safe_sub}':force_style='{sub_style}'"
 
-    if not broll_clips:
-        # Simple: talking head + subtitles only
-        _run_ffmpeg(
-            [
-                "-i",
-                talking_head_path,
-                "-vf",
-                sub_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "22",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                output_path,
-            ]
-        )
-        print(f"[SaaSShorts] ✅ Final video (simple): {output_path}")
-        return output_path
-
-    # Complex: talking head with b-roll inserts
     th_duration = _get_media_duration(talking_head_path)
     sorted_broll = sorted(broll_clips, key=lambda x: x["start"])
 
@@ -1245,6 +1219,8 @@ def composite_video(
     inputs = ["-i", talking_head_path]
     for clip in sorted_broll:
         inputs.extend(["-i", clip["path"]])
+    if hook_card:
+        inputs.extend(["-i", hook_card])
 
     filter_parts = []
     concat_parts = []
@@ -1268,7 +1244,12 @@ def composite_video(
 
     n = len(segments)
     filter_parts.append(f"{''.join(concat_parts)}concat=n={n}:v=1:a=1[outv][outa]")
-    filter_parts.append(f"[outv]{sub_filter}[finalv]")
+    picture = "[outv]"
+    if hook_card:
+        card = f"[{len(sorted_broll) + 1}:v]"
+        filter_parts.append(f"{picture}{card}overlay=(W-w)/2:H*0.15:enable='lt(t,{hook_end:.3f})'[hooked]")
+        picture = "[hooked]"
+    filter_parts.append(f"{picture}{sub_filter}[finalv]")
 
     filter_str = ";".join(filter_parts)
 
@@ -1294,7 +1275,7 @@ def composite_video(
             output_path,
         ]
     )
-    print(f"[SaaSShorts] ✅ Final video (composite): {output_path}")
+    print(f"[SaaSShorts] ✅ Final video: {output_path}")
     return output_path
 
 
@@ -1452,12 +1433,19 @@ def generate_full_video(
 
     # ── Step 5: Generate subtitles (from actual audio, not script text) ──
     log("[5/6] Transcribing audio and generating TikTok-style subtitles...")
-    generate_tiktok_subs(audio_path, srt_path, max_words=2, language="he" if _is_hebrew(full_narration) else None)
+    generate_tiktok_subs(audio_path, srt_path, max_words=2, language="he" if is_hebrew(full_narration) else None)
 
     # ── Step 6: Composite final video ──
     log("[6/6] Compositing final video with FFmpeg...")
-    hook_text = script.get("hook_text", "")
-    composite_video(talking_head, broll_clips, srt_path, hook_text, final_path)
+    hook_card = None
+    if hook_text := script.get("hook_text"):
+        try:
+            hook_card = draw_hook_card(hook_text, 970, 84, os.path.join(output_dir, f"{title_slug}_hook.png"))
+        except (OSError, KeyError, ValueError) as e:
+            # The paid clips already exist by now, so a missing font must not lose the video.
+            log(f"  ⚠️ Hook text failed (skipping): {e}")
+    hook_end = next((seg["end"] for seg in script.get("segments", []) if seg.get("type") == "hook"), 5)
+    composite_video(talking_head, broll_clips, srt_path, final_path, hook_card, hook_end)
 
     log("🎉 Video generation complete!")
 

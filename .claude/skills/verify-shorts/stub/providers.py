@@ -34,7 +34,7 @@ SCRIPTS = [
         "hashtags": ["#קפה"],
         "caption": "הקישור בביו",
     }
-    for title, hook in [("Hook A", "די לבזבז זמן"), ("Hook B", "לא תאמינו")]
+    for title, hook in [("Hook A", "חוסכים 50% מהזמן עם CafeFlow! 🔥"), ("Hook B", "לא תאמינו")]
 ]
 
 requests: list[dict] = []

@@ -1,6 +1,6 @@
 # Hebrew Shorts Generator
 
-Turns a product URL or a short description into a vertical Hebrew video for TikTok, Reels and Shorts. It writes the script, generates an actor and a Hebrew voiceover, cuts in b-roll, and burns in right-to-left subtitles.
+Turns a product URL or a short description into a vertical Hebrew video for TikTok, Reels and Shorts. It writes the script, generates an actor and a Hebrew voiceover, cuts in b-roll, and burns in a hook title and right-to-left subtitles.
 
 ## Run it
 
@@ -24,7 +24,7 @@ cd backend && uv sync && uv run uvicorn app:app --reload
 cd frontend && npm ci && npm run dev    # http://localhost:5173, proxies to :8000
 ```
 
-Set `BACKEND_URL` if the backend runs elsewhere.
+Set `BACKEND_URL` if the backend runs elsewhere. Outside Docker, the hook title also needs the [Culmus](https://culmus.sourceforge.io/) fonts and a Pillow build with Raqm. Without them the video renders with no hook title and the job log says so.
 
 ## Check a change
 

@@ -82,12 +82,50 @@ def test_hebrew_subtitles_keep_logical_order_and_use_hebrew_font(words, tmp_path
     assert "Style: TikTok,David CLM," in out.read_text(encoding="utf-8")
 
 
+def filter_graph(commands):
+    command = next(c for c in commands if c[0] == "ffmpeg")
+    return command[command.index("-filter_complex") + 1]
+
+
+def render_with_hook(tmp_path, log=lambda m: None):
+    script = {
+        "title": "Demo",
+        "hook_text": "חסכו זמן",
+        "full_narration": "hi",
+        "segments": [{"type": "hook", "visual": "actor_talking", "start": 0, "end": 4}],
+    }
+    config = {"fal_key": "f", "elevenlabs_key": "e", "video_mode": "lowcost"}
+    return saasshorts.generate_full_video(script, config, str(tmp_path), log=log)
+
+
+def test_hook_card_is_shown_until_the_hook_segment_ends(providers, ffmpeg, words, monkeypatch, tmp_path):
+    words("hi")
+    drawn = []
+    monkeypatch.setattr(saasshorts, "draw_hook_card", lambda text, *a: drawn.append(text) or "card.png")
+    render_with_hook(tmp_path)
+    assert drawn == ["חסכו זמן"]
+    assert next(c for c in ffmpeg if c[0] == "ffmpeg").count("card.png") == 1
+    assert "[1:v]overlay=(W-w)/2:H*0.15:enable='lt(t,4.000)'" in filter_graph(ffmpeg)
+
+
+@pytest.mark.parametrize("error", [OSError("cannot open resource"), KeyError("raqm")])
+def test_video_survives_a_hook_card_that_cannot_be_drawn(error, providers, ffmpeg, words, monkeypatch, tmp_path):
+    words("hi")
+    logs = []
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(saasshorts, "draw_hook_card", fail)
+    render_with_hook(tmp_path, logs.append)
+    assert (tmp_path / "demo_final.mp4").exists()
+    assert "overlay" not in filter_graph(ffmpeg)
+    assert any("Hook text failed" in line for line in logs)
+
+
 def test_broll_replaces_picture_but_keeps_actor_audio(ffmpeg, tmp_path):
-    saasshorts.composite_video(
-        "head.mp4", [{"path": "b.mp4", "start": 5, "end": 9}], "s.ass", "hook", str(tmp_path / "o.mp4")
-    )
-    graph = next(c for c in ffmpeg if c[0] == "ffmpeg")
-    graph = graph[graph.index("-filter_complex") + 1]
+    saasshorts.composite_video("head.mp4", [{"path": "b.mp4", "start": 5, "end": 9}], "s.ass", str(tmp_path / "o.mp4"))
+    graph = filter_graph(ffmpeg)
     cuts = re.findall(r"\[(\d):v\]trim=start=([\d.]+):end=([\d.]+)", graph)
     assert [(int(i), float(a), float(b)) for i, a, b in cuts] == [(0, 0, 5), (1, 0, 4), (0, 9, 20)]
     assert set(re.findall(r"\[(\d):a\]atrim", graph)) == {"0"}

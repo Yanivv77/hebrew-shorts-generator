@@ -21,7 +21,8 @@ const HELP = `Usage: node .claude/skills/verify-shorts/control.mjs <command>
 Lifecycle
   up                         build the image, start app + stub providers, open a headless browser
   doctor                     read-only: is this instance worth driving?
-  down                       stop everything 'up' started (evidence in .verify/ is kept)
+  down [--dry-run]           stop everything 'up' started (evidence in .verify/ is kept);
+                             --dry-run lists what would stop and changes nothing
 
 Drive (targets are ARIA roles and accessible names)
   goto [route]               e.g. goto gallery (no leading slash)
@@ -35,10 +36,12 @@ Observe
   screenshot <name>          .verify/<name>.png
   requests                   calls the app made to the stub providers
   frame <video_url> <sec> <name>   .verify/<name>.png, one frame of a rendered /videos/... file
+  save <video_url> <name>    .verify/<name>.mp4, a copy of a rendered /videos/... file
   logs                       app container logs
 
 Journeys
-  journey create-video       keys -> analyze -> actor -> render -> publish, with evidence`
+  journey create-video       keys -> analyze -> actor -> render -> publish, with screenshots,
+                             frames and the finished video`
 
 class UserError extends Error {}
 
@@ -140,21 +143,39 @@ function stopBrowser() {
   unlinkSync(BROWSER_STATE)
 }
 
-function evidencePath(name) {
+function evidencePath(name, extension = 'png') {
   mkdirSync(EVIDENCE, { recursive: true })
-  return path.join(EVIDENCE, `${path.basename(name)}.png`)
+  return path.join(EVIDENCE, `${path.basename(name)}.${extension}`)
+}
+
+function containerPath(videoUrl) {
+  if (!videoUrl?.startsWith('/videos/')) throw new UserError('Expected a /videos/... path from this instance, such as video.url in the journey output.')
+  return `/app/output/${videoUrl.slice('/videos/'.length)}`
+}
+
+function saveVideo(videoUrl, name) {
+  const file = evidencePath(name, 'mp4')
+  compose('cp', `app:${containerPath(videoUrl)}`, file)
+  return file
 }
 
 const providerRequests = () =>
   JSON.parse(compose('exec', '-T', 'providers', 'curl', '-fsS', 'http://localhost:9000/requests'))
 
 function extractFrame(videoUrl, seconds, name) {
-  if (!videoUrl?.startsWith('/videos/')) throw new UserError('frame needs a /videos/... path from this instance')
+  const source = containerPath(videoUrl)
   const file = evidencePath(name)
-  const source = `/app/output/${videoUrl.slice('/videos/'.length)}`
   compose('exec', '-T', 'app', 'ffmpeg', '-y', '-loglevel', 'error', '-ss', String(seconds), '-i', source, '-frames:v', '1', '/tmp/frame.png')
   compose('cp', 'app:/tmp/frame.png', file)
   return file
+}
+
+// Mean luma (0-255) of the strip just inside the top edge of the hook card.
+function hookCardBrightness(videoUrl, seconds) {
+  const source = containerPath(videoUrl)
+  const filter = 'crop=200:8:440:316,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-'
+  const out = compose('exec', '-T', 'app', 'ffmpeg', '-loglevel', 'error', '-ss', String(seconds), '-i', source, '-frames:v', '1', '-vf', filter, '-f', 'null', '-')
+  return Number(out.match(/YAVG=([\d.]+)/)[1])
 }
 
 function assert(condition, message) {
@@ -179,9 +200,9 @@ async function createVideo(page) {
 
   await page.getByLabel('כתובת אתר').fill('http://providers:9000/site')
   await button('נתח מוצר').click()
-  await button('בחר סקריפט: די לבזבז זמן').waitFor()
+  await button('בחר סקריפט: חוסכים 50% מהזמן').waitFor()
   await shot('create-video-1-scripts')
-  await button('בחר סקריפט: די לבזבז זמן').click()
+  await button('בחר סקריפט: חוסכים 50% מהזמן').click()
 
   await button('צור אפשרויות שחקן').click()
   await button('שחקן 1').click()
@@ -199,6 +220,9 @@ async function createVideo(page) {
   await shot('create-video-3-rendered')
   evidence.push(extractFrame(video.url, 2, 'create-video-4-actor-frame'))
   evidence.push(extractFrame(video.url, 5, 'create-video-5-broll-frame'))
+  evidence.push(saveVideo(video.url, 'create-video'))
+  assert(hookCardBrightness(video.url, 2) > 180, 'the hook card is on screen at 2s')
+  assert(hookCardBrightness(video.url, 5) < 120, 'the hook card is gone at 5s')
   await button('המשך לשיתוף').click()
 
   await button('שתף ברשתות').click()
@@ -232,7 +256,13 @@ const commands = {
     const ok = app && running.providers === 'healthy' && /javascript/.test(type ?? '') && !browser.startsWith('error')
     return { ok, url: URL_BASE, services: running, script_content_type: type, browser }
   },
-  async down() {
+  async down(flag) {
+    if (flag === '--dry-run') {
+      const containers = compose('ps', '--all', '--format', '{{.Name}}').trim().split('\n').filter(Boolean)
+      const browser_pid = existsSync(BROWSER_STATE) ? JSON.parse(readFileSync(BROWSER_STATE, 'utf8')).pid : null
+      return { dry_run: true, would_stop: { containers, browser_pid }, would_keep: [EVIDENCE, 'volume shorts-verify_whisper-models'] }
+    }
+    if (flag) throw new UserError(`Unknown option '${flag}'. Use 'down' or 'down --dry-run'.`)
     stopBrowser()
     compose('down', '--remove-orphans')
     return { ok: true, evidence: EVIDENCE }
@@ -255,6 +285,7 @@ const commands = {
   }),
   requests: async () => providerRequests(),
   frame: async (url, seconds, name) => ({ file: extractFrame(url, seconds ?? 1, name ?? 'frame') }),
+  save: async (url, name) => ({ file: saveVideo(url, name ?? 'video') }),
   logs: async () => ({ logs: compose('logs', '--no-log-prefix', '--tail', '200', 'app') }),
   async journey(name) {
     if (name !== 'create-video') throw new UserError('Unknown journey. Available: create-video')

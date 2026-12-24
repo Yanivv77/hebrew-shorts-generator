@@ -42,7 +42,3 @@ extend-immutable-calls = ["fastapi.File", "fastapi.Header"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-
-# Not imported by the app; subtitles.py needs OpenCV, which is not a dependency.
-[tool.ty.src]
-exclude = ["hooks.py", "subtitles.py"]
