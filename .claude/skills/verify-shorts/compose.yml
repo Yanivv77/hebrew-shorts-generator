@@ -1,0 +1,33 @@
+name: shorts-verify
+
+services:
+  app:
+    image: shorts-verify-app
+    build: ../../..
+    ports:
+      - "127.0.0.1:${SHORTS_VERIFY_PORT:-8017}:8000"
+    environment:
+      GOOGLE_GEMINI_BASE_URL: http://providers:9000/gemini
+      ELEVENLABS_API_BASE: http://providers:9000/elevenlabs
+      FAL_QUEUE_BASE: http://providers:9000/fal
+      FAL_STORAGE_BASE: http://providers:9000/fal-storage
+      UPLOAD_POST_API_BASE: http://providers:9000/upload-post
+    volumes:
+      - whisper-models:/root/.cache/huggingface
+    depends_on:
+      providers:
+        condition: service_healthy
+
+  providers:
+    image: shorts-verify-app
+    command: ["python", "/stub/providers.py"]
+    volumes:
+      - ./stub:/stub:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/requests"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  whisper-models:
