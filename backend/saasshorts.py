@@ -12,39 +12,80 @@ Pipeline:
   7. Composite final video with subtitles (FFmpeg)
 """
 
-import os
-import re
 import json
-import time
+import os
+import random
+import re
+import shutil
 import subprocess
-import httpx
-from urllib.parse import urljoin
-from typing import Optional, List, Dict, Callable
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin
+
+import httpx
+
+from config import ELEVENLABS_API_BASE, ELEVENLABS_MODEL, FAL_QUEUE_BASE, FAL_STORAGE_BASE, GEMINI_MODEL
+
+DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
 
 
-ELEVENLABS_API_BASE = "https://api.elevenlabs.io/v1"
-FAL_QUEUE_BASE = "https://queue.fal.run"
-
-# Default ElevenLabs voices (name → voice_id)
-DEFAULT_VOICES = {
-    "Noa (Female, Hebrew)": "hebrew_female_voice_id",   # replace with ElevenLabs Hebrew female voice ID
-    "Amir (Male, Hebrew)": "hebrew_male_voice_id",      # replace with ElevenLabs Hebrew male voice ID
-    "Rachel (Female, calm)": "21m00Tcm4TlvDq8ikWAM",
-    "Drew (Male, confident)": "29vD33N1CtxCmqQRPOHJ",
-    "Bella (Female, soft)": "EXAVITQu4vr4xnSDxMaL",
-    "Antoni (Male, warm)": "ErXwobaYiN019PkySvjV",
-    "Josh (Male, deep)": "TxGEqnHWrfWFTfGW9XjX",
-    "Sam (Male, raspy)": "yoZ06aMxZJJ28mfd3POQ",
-}
+def _is_hebrew(text: str) -> bool:
+    return any("א" <= ch <= "ת" for ch in text)
 
 
-GEMINI_MODEL = "gemini-3-flash-preview"
+def _gemini_text(prompt: str, gemini_key: str, purpose: str, **config) -> str:
+    from google import genai
+    from google.genai import types
+
+    with genai.Client(api_key=gemini_key) as client:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json", **config),
+        )
+    if not response.text:
+        raise RuntimeError(f"Gemini returned empty response for {purpose}")
+    return response.text
+
+
+def _extract_json(text: str, brackets: str):
+    """Parse the outermost JSON value, ignoring code fences or prose around it."""
+    start, end = text.find(brackets[0]), text.rfind(brackets[1])
+    return json.loads(text[start : end + 1] if start != -1 and end != -1 else text)
+
+
+def _download(url: str, path: str) -> str:
+    with httpx.Client(timeout=180.0, follow_redirects=True) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+    with open(path, "wb") as f:
+        f.write(resp.content)
+    return path
+
+
+def _media_url(value) -> str:
+    """fal.ai models return media as either a URL or a {"url": ...} object."""
+    return value["url"] if isinstance(value, dict) else value
+
+
+def _first_image_url(result: dict) -> str:
+    images = result.get("images") or result.get("output")
+    if not images:
+        raise RuntimeError(f"No images in fal.ai result: {list(result)}")
+    return _media_url(images[0])
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    result = subprocess.run(["ffmpeg", "-y", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed: {result.stderr[-2000:]}")
 
 
 # ═══════════════════════════════════════════════════════════════════════
 # Phase 1: Website Scraping, Web Research & Analysis
 # ═══════════════════════════════════════════════════════════════════════
+
 
 def research_saas_online(url: str, gemini_key: str) -> dict:
     """
@@ -113,7 +154,7 @@ Be thorough. Use REAL data from your search results, not made-up information."""
     # Extract grounding sources
     sources = []
     try:
-        metadata = response.candidates[0].grounding_metadata
+        metadata = response.candidates[0].grounding_metadata if response.candidates else None
         if metadata and metadata.grounding_chunks:
             for chunk in metadata.grounding_chunks:
                 if chunk.web:
@@ -129,20 +170,10 @@ Be thorough. Use REAL data from your search results, not made-up information."""
         print("[SaaSShorts] ⚠️ Gemini returned empty response for web research")
         return {"raw_research": "", "product_name": domain, "grounding_sources": sources}
 
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\n?", "", text)
-        text = re.sub(r"\n?```$", "", text)
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1:
-        text = text[start : end + 1]
-
     try:
-        research = json.loads(text)
+        research = _extract_json(raw, "{}")
     except json.JSONDecodeError:
-        research = {"raw_research": text, "product_name": domain}
+        research = {"raw_research": raw, "product_name": domain}
 
     research["grounding_sources"] = sources
     print(f"[SaaSShorts] ✅ Web research complete: {len(sources)} sources found")
@@ -198,10 +229,11 @@ def scrape_website(url: str) -> dict:
     base_host = httpx.URL(url).host
     subpages = set()
     for a in soup.find_all("a", href=True):
-        href = a["href"].lower()
+        link = str(a["href"])
+        href = link.lower()
         if any(kw in href for kw in ["pricing", "features", "about", "product", "why", "how-it-works", "use-case"]):
             try:
-                full_url = urljoin(url, a["href"])
+                full_url = urljoin(url, link)
                 full_host = httpx.URL(full_url).host
                 if base_host and full_host and base_host == full_host:
                     subpages.add(full_url)
@@ -238,49 +270,56 @@ def scrape_website(url: str) -> dict:
     return result
 
 
-def analyze_saas(scraped_data: dict, gemini_key: str, web_research: dict = None) -> dict:
+def describe_product(description: str) -> dict:
+    """Shape a user-written description like scrape_website() output."""
+    return {
+        "url": "(no website)",
+        "title": "",
+        "meta_description": "",
+        "headings": [],
+        "main_content": description,
+        "additional_pages": "",
+    }
+
+
+def analyze_saas(scraped_data: dict, gemini_key: str, web_research: dict | None = None) -> dict:
     """
     Deep analysis of a SaaS product combining website scraping + web research.
     Uses Gemini 3 Flash for synthesis.
     """
-    from google import genai
-    from google.genai import types
-
     print(f"[SaaSShorts] 🧠 Analyzing {scraped_data['url']} (with web research)...")
-
-    client = genai.Client(api_key=gemini_key)
 
     # Build web research context
     research_context = ""
     if web_research:
         research_context = f"""
 === WEB RESEARCH (from Google Search) ===
-Product: {web_research.get('product_name', 'Unknown')}
-What it does: {web_research.get('what_it_does', 'N/A')}
-Target market: {web_research.get('target_market', 'N/A')}
-Pricing: {web_research.get('pricing_info', 'N/A')}
-User sentiment: {web_research.get('user_sentiment', 'N/A')}
+Product: {web_research.get("product_name", "Unknown")}
+What it does: {web_research.get("what_it_does", "N/A")}
+Target market: {web_research.get("target_market", "N/A")}
+Pricing: {web_research.get("pricing_info", "N/A")}
+User sentiment: {web_research.get("user_sentiment", "N/A")}
 
 Real user reviews:
-{json.dumps(web_research.get('real_reviews', [])[:8], indent=2)}
+{json.dumps(web_research.get("real_reviews", [])[:8], indent=2)}
 
 Common complaints from real users:
-{json.dumps(web_research.get('common_complaints', []), indent=2)}
+{json.dumps(web_research.get("common_complaints", []), indent=2)}
 
 What users love:
-{json.dumps(web_research.get('common_praise', []), indent=2)}
+{json.dumps(web_research.get("common_praise", []), indent=2)}
 
 Competitors:
-{json.dumps(web_research.get('competitors', []), indent=2)}
+{json.dumps(web_research.get("competitors", []), indent=2)}
 
 Viral angles from existing content:
-{json.dumps(web_research.get('viral_potential', []), indent=2)}
+{json.dumps(web_research.get("viral_potential", []), indent=2)}
 
 Key differentiators:
-{json.dumps(web_research.get('key_differentiators', []), indent=2)}
+{json.dumps(web_research.get("key_differentiators", []), indent=2)}
 
 Content angles found online:
-{json.dumps(web_research.get('content_angles_from_web', []), indent=2)}
+{json.dumps(web_research.get("content_angles_from_web", []), indent=2)}
 """
 
     prompt = f"""You are an expert SaaS marketing analyst and UGC content strategist. Analyze this SaaS product for creating viral UGC-style marketing videos.
@@ -291,16 +330,16 @@ You have TWO sources of information:
 
 Combine BOTH to create the most accurate and compelling analysis possible. Prioritize REAL user pain points and sentiments from the web research.
 
-Website: {scraped_data['url']}
-Title: {scraped_data['title']}
-Meta: {scraped_data['meta_description']}
-Headings: {json.dumps(scraped_data['headings'][:15])}
+Website: {scraped_data["url"]}
+Title: {scraped_data["title"]}
+Meta: {scraped_data["meta_description"]}
+Headings: {json.dumps(scraped_data["headings"][:15])}
 
 === WEBSITE CONTENT ===
-{scraped_data['main_content'][:6000]}
+{scraped_data["main_content"][:6000]}
 
 === ADDITIONAL PAGES ===
-{scraped_data['additional_pages'][:8000]}
+{scraped_data["additional_pages"][:8000]}
 {research_context}
 
 Return a JSON object:
@@ -334,36 +373,19 @@ Return a JSON object:
 IMPORTANT: Use REAL pain points from user reviews when available. Real frustrations make the best UGC content.
 Include 5-8 pain points, 4-6 emotional hooks, and 4+ viral angles."""
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-
-    raw = response.text
-    if not raw:
-        raise Exception("Gemini returned empty response for SaaS analysis")
-
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\n?", "", text)
-        text = re.sub(r"\n?```$", "", text)
-
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end != -1:
-        text = text[start : end + 1]
-
+    raw = _gemini_text(prompt, gemini_key, "SaaS analysis")
     try:
-        analysis = json.loads(text)
+        analysis = _extract_json(raw, "{}")
     except json.JSONDecodeError as e:
-        raise Exception(f"Failed to parse analysis JSON: {e}\nRaw: {text[:500]}")
+        raise RuntimeError(f"Failed to parse analysis JSON: {e}\nRaw: {raw[:500]}") from e
 
     # Attach web research sources for reference
     if web_research and web_research.get("grounding_sources"):
         analysis["_web_sources"] = web_research["grounding_sources"]
 
-    print(f"[SaaSShorts] ✅ Analysis: {analysis.get('product_name', '?')} ({len(analysis.get('pain_points', []))} pain points)")
+    print(
+        f"[SaaSShorts] ✅ Analysis: {analysis.get('product_name', '?')} ({len(analysis.get('pain_points', []))} pain points)"
+    )
     return analysis
 
 
@@ -376,13 +398,8 @@ def generate_scripts(
     actor_gender: str = "female",
 ) -> list:
     """Generate video scripts based on SaaS analysis."""
-    from google import genai
-    from google.genai import types
-
     lang_name = "Hebrew" if language == "he" else ("Spanish" if language == "es" else "English")
     print(f"[SaaSShorts] 📝 Generating {num_scripts} scripts ({style}, {lang_name})...")
-
-    client = genai.Client(api_key=gemini_key)
 
     style_guide = {
         "ugc": "Natural, authentic UGC style. Person talking to camera like sharing a discovery with a friend. Casual, genuine.",
@@ -420,7 +437,7 @@ Generate {num_scripts} video scripts to promote this product/business.
 PRODUCT ANALYSIS:
 {json.dumps(analysis, indent=2)}
 
-STYLE: {style_guide.get(style, style_guide['ugc'])}
+STYLE: {style_guide.get(style, style_guide["ugc"])}
 
 Each script MUST be 20-25 seconds total. NEVER longer than 25 seconds.
 
@@ -524,33 +541,11 @@ RULES:
 - Example female: "a 26 year old attractive european woman, light brown wavy hair, wearing a white tank top, natural minimal makeup, friendly face"
 - Example male: "a 29 year old european man, short dark hair, light stubble, wearing a navy t-shirt, smart casual look" """
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            max_output_tokens=8192,
-        ),
-    )
-
-    raw = response.text
-    if not raw:
-        raise Exception("Gemini returned empty response for script generation")
-
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\n?", "", text)
-        text = re.sub(r"\n?```$", "", text)
-
-    start = text.find("[")
-    end = text.rfind("]")
-    if start != -1 and end != -1:
-        text = text[start : end + 1]
-
+    raw = _gemini_text(prompt, gemini_key, "script generation", max_output_tokens=8192)
     try:
-        scripts = json.loads(text)
+        scripts = _extract_json(raw, "[]")
     except json.JSONDecodeError as e:
-        raise Exception(f"Failed to parse scripts JSON: {e}\nRaw: {text[:500]}")
+        raise RuntimeError(f"Failed to parse scripts JSON: {e}\nRaw: {raw[:500]}") from e
 
     print(f"[SaaSShorts] ✅ Generated {len(scripts)} scripts")
     return scripts
@@ -559,6 +554,7 @@ RULES:
 # ═══════════════════════════════════════════════════════════════════════
 # Phase 2: Asset Generation
 # ═══════════════════════════════════════════════════════════════════════
+
 
 def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) -> dict:
     """
@@ -579,12 +575,12 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
 
     if resp.status_code >= 400:
         print(f"[fal.ai] Submit error: {resp.text[:500]}")
-        raise Exception(f"fal.ai error ({resp.status_code}): {resp.text[:300]}")
+        raise RuntimeError(f"fal.ai error ({resp.status_code}): {resp.text[:300]}")
 
     try:
         submit_data = resp.json()
-    except json.JSONDecodeError:
-        raise Exception(f"fal.ai invalid JSON: {resp.text[:300]}")
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"fal.ai invalid JSON: {resp.text[:300]}") from e
 
     request_id = submit_data.get("request_id")
     if not request_id:
@@ -623,7 +619,7 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
 
         elif status in ("FAILED", "CANCELLED"):
             error = status_data.get("error", "unknown error")
-            raise Exception(f"fal.ai job {status}: {error}")
+            raise RuntimeError(f"fal.ai job {status}: {error}")
 
         # Log progress
         queue_pos = status_data.get("queue_position", "")
@@ -631,7 +627,7 @@ def _fal_run(model_id: str, input_data: dict, fal_key: str, timeout: int = 600) 
         print(f"[fal.ai] {model_id}: {status}{pos_info} ({elapsed}s)")
         time.sleep(5)
 
-    raise Exception(f"fal.ai job timed out after {timeout}s for {model_id}")
+    raise RuntimeError(f"fal.ai job timed out after {timeout}s for {model_id}")
 
 
 def _fal_upload_file(file_path: str, fal_key: str) -> str:
@@ -654,7 +650,7 @@ def _fal_upload_file(file_path: str, fal_key: str) -> str:
     # Initiate upload
     with httpx.Client(timeout=30.0) as client:
         resp = client.post(
-            "https://rest.alpha.fal.ai/storage/upload/initiate",
+            f"{FAL_STORAGE_BASE}/storage/upload/initiate",
             headers={**headers, "Content-Type": "application/json"},
             json={"file_name": filename, "content_type": content_type},
         )
@@ -681,21 +677,35 @@ def _fal_upload_file(file_path: str, fal_key: str) -> str:
 
 
 def generate_actor_images(
-    description: str, fal_key: str, output_dir: str, title_slug: str, num_options: int = 3,
-    product_description: str = None,
-) -> List[str]:
+    description: str,
+    fal_key: str,
+    output_dir: str,
+    title_slug: str,
+    num_options: int = 3,
+    product_description: str | None = None,
+) -> list[str]:
     """Generate multiple hyper-realistic actor portrait options using Flux 2 Pro."""
     print(f"[SaaSShorts] 🎨 Generating {num_options} actor image options (Flux 2 Pro)...")
 
     # Clean description: strip scene/actions, keep only physical appearance
     clean_desc = description
-    for remove in ["hablando", "talking", "sentad", "sitting", "desde", "from", "con una", "with a", "detrás", "behind"]:
+    for remove in [
+        "hablando",
+        "talking",
+        "sentad",
+        "sitting",
+        "desde",
+        "from",
+        "con una",
+        "with a",
+        "detrás",
+        "behind",
+    ]:
         if remove in clean_desc.lower():
             idx = clean_desc.lower().find(remove)
             if idx > 10:
                 clean_desc = clean_desc[:idx].rstrip(" ,.")
 
-    import random
     img_num = random.randint(1000, 9999)
 
     if product_description:
@@ -706,6 +716,7 @@ def generate_actor_images(
     print(f"[SaaSShorts]   Prompt: {prompt[:120]}...{' (with product)' if product_description else ''}")
 
     paths = []
+
     # Flux 2 Pro — #1 for photorealistic faces
     def _gen_one(i):
         result = _fal_run(
@@ -719,16 +730,9 @@ def generate_actor_images(
             fal_key,
             timeout=300,
         )
-        images = result.get("images") or result.get("output", [])
-        if not images:
-            raise Exception(f"No images in actor result: {list(result.keys())}")
-        img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
         img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img_url)
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
-        print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
+        _download(_first_image_url(result), img_path)
+        print(f"[SaaSShorts] ✅ Actor option {i + 1}: {img_path}")
         return img_path
 
     with ThreadPoolExecutor(max_workers=num_options) as executor:
@@ -738,28 +742,13 @@ def generate_actor_images(
 
     return sorted(paths)
 
-    paths = []
-    for i, img in enumerate(result.get("images", [])):
-        img_path = os.path.join(output_dir, f"{title_slug}_actor_option_{i}.png")
-        with httpx.Client(timeout=60.0) as client:
-            img_resp = client.get(img["url"])
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
-        paths.append(img_path)
-        print(f"[SaaSShorts] ✅ Actor option {i+1}: {img_path}")
 
-    return paths
-
-
-def generate_actor_image(
-    description: str, fal_key: str, output_path: str
-) -> str:
+def generate_actor_image(description: str, fal_key: str, output_path: str) -> str:
     """Generate a single actor image using Recraft V4."""
     output_dir = os.path.dirname(output_path)
     title_slug = os.path.basename(output_path).replace("_actor.png", "")
     paths = generate_actor_images(description, fal_key, output_dir, title_slug, num_options=1)
     if paths:
-        import shutil
         shutil.move(paths[0], output_path)
     return output_path
 
@@ -768,7 +757,7 @@ def generate_voiceover(
     text: str,
     elevenlabs_key: str,
     output_path: str,
-    voice_id: str = "21m00Tcm4TlvDq8ikWAM",
+    voice_id: str = DEFAULT_VOICE_ID,
 ) -> str:
     """Generate voiceover audio using ElevenLabs TTS."""
     print(f"[SaaSShorts] 🎙️ Generating voiceover ({len(text)} chars)...")
@@ -782,7 +771,7 @@ def generate_voiceover(
 
     body = {
         "text": text,
-        "model_id": "eleven_multilingual_v2",
+        "model_id": ELEVENLABS_MODEL,
         "voice_settings": {
             "stability": 0.5,
             "similarity_boost": 0.75,
@@ -794,7 +783,7 @@ def generate_voiceover(
     with httpx.Client(timeout=120.0) as client:
         resp = client.post(url, headers=headers, json=body)
         if resp.status_code != 200:
-            raise Exception(f"ElevenLabs TTS error ({resp.status_code}): {resp.text}")
+            raise RuntimeError(f"ElevenLabs TTS error ({resp.status_code}): {resp.text}")
 
         with open(output_path, "wb") as f:
             f.write(resp.content)
@@ -816,13 +805,15 @@ def get_elevenlabs_voices(elevenlabs_key: str) -> list:
 
     voices = []
     for v in data.get("voices", []):
-        voices.append({
-            "voice_id": v["voice_id"],
-            "name": v["name"],
-            "category": v.get("category", ""),
-            "labels": v.get("labels", {}),
-            "preview_url": v.get("preview_url", ""),
-        })
+        voices.append(
+            {
+                "voice_id": v["voice_id"],
+                "name": v["name"],
+                "category": v.get("category", ""),
+                "labels": v.get("labels", {}),
+                "preview_url": v.get("preview_url", ""),
+            }
+        )
 
     return voices
 
@@ -831,6 +822,7 @@ def get_elevenlabs_voices(elevenlabs_key: str) -> list:
 # Phase 3: Video Generation
 # ═══════════════════════════════════════════════════════════════════════
 
+
 def generate_talking_head(
     image_path: str,
     audio_path: str,
@@ -838,7 +830,7 @@ def generate_talking_head(
     output_path: str,
 ) -> str:
     """Generate talking head video using Kling Avatar v2 Standard on fal.ai."""
-    print(f"[SaaSShorts] 🗣️ Generating talking head (Kling Avatar v2)...")
+    print("[SaaSShorts] 🗣️ Generating talking head (Kling Avatar v2)...")
 
     # Upload image and audio to fal.ai CDN
     image_url = _fal_upload_file(image_path, fal_key)
@@ -860,13 +852,7 @@ def generate_talking_head(
         timeout=600,
     )
 
-    video_url = result["video"]["url"]
-
-    # Download video
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    _download(_media_url(result["video"]), output_path)
 
     print(f"[SaaSShorts] ✅ Talking head: {output_path}")
     return output_path
@@ -882,14 +868,14 @@ def generate_talking_head_lowcost(
     Low-cost talking head: Hailuo 2.3 Fast img2video → VEED Lipsync.
     ~$0.39 vs ~$1.69 for Kling Avatar v2.
     """
-    print(f"[SaaSShorts] 🗣️ Generating talking head (Low Cost: Hailuo + VEED Lipsync)...")
+    print("[SaaSShorts] 🗣️ Generating talking head (Low Cost: Hailuo + VEED Lipsync)...")
 
     # Step 1: Generate 6s video from image using MiniMax Hailuo 2.3 Fast ($0.19)
     # Cache the Hailuo clip so retries don't re-generate it
     hailuo_cache_path = output_path.replace(".mp4", "_hailuo_cache.mp4")
 
     if os.path.exists(hailuo_cache_path) and os.path.getsize(hailuo_cache_path) > 0:
-        print(f"[SaaSShorts]   Hailuo clip cached, skipping generation.")
+        print("[SaaSShorts]   Hailuo clip cached, skipping generation.")
         hailuo_video_url = _fal_upload_file(hailuo_cache_path, fal_key)
     else:
         image_url = _fal_upload_file(image_path, fal_key)
@@ -909,22 +895,13 @@ def generate_talking_head_lowcost(
         )
 
         print(f"[SaaSShorts]   Hailuo response keys: {list(hailuo_result.keys())}")
-        if "video" in hailuo_result:
-            hailuo_video_url = hailuo_result["video"]["url"] if isinstance(hailuo_result["video"], dict) else hailuo_result["video"]
-        elif "video_url" in hailuo_result:
-            hailuo_video_url = hailuo_result["video_url"]
-        elif "output" in hailuo_result:
-            hailuo_video_url = hailuo_result["output"]["url"] if isinstance(hailuo_result["output"], dict) else hailuo_result["output"]
-        else:
-            raise Exception(f"No video in Hailuo result: {hailuo_result}")
+        video = next((hailuo_result[k] for k in ("video", "video_url", "output") if k in hailuo_result), None)
+        if not video:
+            raise RuntimeError(f"No video in Hailuo result: {hailuo_result}")
+        hailuo_video_url = _media_url(video)
+        _download(hailuo_video_url, hailuo_cache_path)
 
-        # Save Hailuo clip locally for retry cache
-        with httpx.Client(timeout=180.0) as client:
-            vid_resp = client.get(hailuo_video_url)
-            with open(hailuo_cache_path, "wb") as f:
-                f.write(vid_resp.content)
-
-        print(f"[SaaSShorts]   Hailuo 2.3 Fast 6s clip ready (cached for retry).")
+        print("[SaaSShorts]   Hailuo 2.3 Fast 6s clip ready (cached for retry).")
 
     # Step 2: Upload audio for lip-sync
     audio_url = _fal_upload_file(audio_path, fal_key)
@@ -941,27 +918,19 @@ def generate_talking_head_lowcost(
     )
 
     print(f"[SaaSShorts]   VEED Lipsync response keys: {list(lipsync_result.keys())}")
-    if "video" in lipsync_result:
-        lipsync_video_url = lipsync_result["video"]["url"] if isinstance(lipsync_result["video"], dict) else lipsync_result["video"]
-    else:
-        raise Exception(f"No video in VEED Lipsync result: {lipsync_result}")
-
-    with httpx.Client(timeout=180.0) as client:
-        vid_resp = client.get(lipsync_video_url)
-        with open(output_path, "wb") as f:
-            f.write(vid_resp.content)
+    if "video" not in lipsync_result:
+        raise RuntimeError(f"No video in VEED Lipsync result: {lipsync_result}")
+    _download(_media_url(lipsync_result["video"]), output_path)
 
     print(f"[SaaSShorts] ✅ Talking head (low cost): {output_path}")
     return output_path
 
 
-def generate_broll(
-    prompt: str, fal_key: str, output_path: str, duration: str = "5"
-) -> str:
+def generate_broll(prompt: str, fal_key: str, output_path: str, duration: str = "5") -> str:
     """
     Generate b-roll: Recraft V4 image + Ken Burns zoom effect via FFmpeg.
     """
-    print(f"[SaaSShorts] 🎬 Generating b-roll image + Ken Burns effect...")
+    print("[SaaSShorts] 🎬 Generating b-roll image + Ken Burns effect...")
 
     dur_secs = int(duration)
     img_path = output_path.replace(".mp4", "_img.png")
@@ -978,16 +947,7 @@ def generate_broll(
         timeout=300,
     )
 
-    # Flux 2 Pro returns images in "images" or "output" key
-    images = result.get("images") or result.get("output", [])
-    if not images:
-        raise Exception(f"No images in b-roll result: {list(result.keys())}")
-    img_url = images[0]["url"] if isinstance(images[0], dict) else images[0]
-
-    with httpx.Client(timeout=60.0) as client:
-        img_resp = client.get(img_url)
-        with open(img_path, "wb") as f:
-            f.write(img_resp.content)
+    _download(_first_image_url(result), img_path)
 
     # Step 2: Ken Burns effect — slow zoom in with slight pan
     fps = 30
@@ -1001,21 +961,40 @@ def generate_broll(
         f"d={total_frames}:s=1080x1920:fps={fps},"
         f"setsar=1"
     )
-    cmd = [
-        "ffmpeg", "-y",
-        "-loop", "1", "-i", img_path,          # Input 0: image
-        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",  # Input 1: silent audio
-        "-vf", zoompan_filter,
-        "-t", str(dur_secs),
-        "-map", "0:v", "-map", "1:a",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
-        "-shortest",
-        output_path,
-    ]
-
-    subprocess.run(cmd, check=True, capture_output=True)
+    _run_ffmpeg(
+        [
+            "-loop",
+            "1",
+            "-i",
+            img_path,  # Input 0: image
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",  # Input 1: silent audio
+            "-vf",
+            zoompan_filter,
+            "-t",
+            str(dur_secs),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            output_path,
+        ]
+    )
 
     # Cleanup temp image
     if os.path.exists(img_path):
@@ -1029,12 +1008,17 @@ def generate_broll(
 # Phase 4: Compositing (FFmpeg)
 # ═══════════════════════════════════════════════════════════════════════
 
+
 def _get_media_duration(path: str) -> float:
     """Get duration of a media file using ffprobe."""
     cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
         path,
     ]
     try:
@@ -1056,39 +1040,41 @@ def _format_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def transcribe_audio_for_subs(audio_path: str) -> list:
+def transcribe_audio_for_subs(audio_path: str, language: str | None = None) -> list:
     """
     Transcribe audio with word-level timestamps using faster-whisper.
     Returns list of {"word": str, "start": float, "end": float}.
     """
     from faster_whisper import WhisperModel
 
-    print(f"[SaaSShorts] 🎙️ Transcribing audio for subtitles...")
-    model = WhisperModel("base", device="cpu", compute_type="int8")
-    segments, info = model.transcribe(audio_path, word_timestamps=True)
+    print("[SaaSShorts] 🎙️ Transcribing audio for subtitles...")
+    model = WhisperModel("small" if language == "he" else "base", device="cpu", compute_type="int8")
+    segments, _ = model.transcribe(audio_path, word_timestamps=True, language=language)
 
     words = []
     for segment in segments:
         if segment.words:
             for w in segment.words:
-                words.append({
-                    "word": w.word.strip(),
-                    "start": w.start,
-                    "end": w.end,
-                })
+                words.append(
+                    {
+                        "word": w.word.strip(),
+                        "start": w.start,
+                        "end": w.end,
+                    }
+                )
 
     print(f"[SaaSShorts] ✅ Transcribed {len(words)} words")
     return words
 
 
-def generate_tiktok_subs(audio_path: str, output_path: str, max_words: int = 3, language: str = "en") -> str:
+def generate_tiktok_subs(audio_path: str, output_path: str, max_words: int = 3, language: str | None = None) -> str:
     """
     Generate TikTok-style ASS subtitles from audio using Whisper transcription.
 
     Style: Big bold centered text, 1-3 words at a time, white with black outline.
     Matches actual spoken words with precise timestamps.
     """
-    words = transcribe_audio_for_subs(audio_path)
+    words = transcribe_audio_for_subs(audio_path, language)
     if not words:
         # Fallback: empty subtitle file
         with open(output_path, "w") as f:
@@ -1106,7 +1092,7 @@ def generate_tiktok_subs(audio_path: str, output_path: str, max_words: int = 3, 
 
     # Detect Hebrew from transcribed content or explicit language param
     all_text = " ".join(c["text"] for c in chunks)
-    is_hebrew = language == "he" or any('א' <= ch <= 'ת' for ch in all_text)
+    is_hebrew = language == "he" or _is_hebrew(all_text)
 
     font_name = "David CLM" if is_hebrew else "Arial Black"
 
@@ -1158,8 +1144,8 @@ def generate_srt_from_script(segments: list, output_path: str) -> str:
         for i, chunk in enumerate(chunks):
             cs = start_time + i * chunk_dur
             ce = min(start_time + (i + 1) * chunk_dur, end_time)
-            h, m, s, ms = int(cs//3600), int((cs%3600)//60), int(cs%60), int((cs-int(cs))*1000)
-            h2, m2, s2, ms2 = int(ce//3600), int((ce%3600)//60), int(ce%60), int((ce-int(ce))*1000)
+            h, m, s, ms = int(cs // 3600), int((cs % 3600) // 60), int(cs % 60), int((cs - int(cs)) * 1000)
+            h2, m2, s2, ms2 = int(ce // 3600), int((ce % 3600) // 60), int(ce % 60), int((ce - int(ce)) * 1000)
             srt_content += f"{index}\n{h:02d}:{m:02d}:{s:02d},{ms:03d} --> {h2:02d}:{m2:02d}:{s2:02d},{ms2:03d}\n{' '.join(chunk).upper()}\n\n"
             index += 1
     with open(output_path, "w", encoding="utf-8") as f:
@@ -1169,7 +1155,7 @@ def generate_srt_from_script(segments: list, output_path: str) -> str:
 
 def composite_video(
     talking_head_path: str,
-    broll_clips: List[Dict],
+    broll_clips: list[dict],
     srt_path: str,
     hook_text: str,
     output_path: str,
@@ -1179,7 +1165,7 @@ def composite_video(
 
     broll_clips: [{"path": "/path/to/clip.mp4", "start": 12, "end": 17}]
     """
-    print(f"[SaaSShorts] 🎞️ Compositing final video...")
+    print("[SaaSShorts] 🎞️ Compositing final video...")
 
     # Determine subtitle filter based on file type
     safe_sub = srt_path.replace("\\", "/").replace(":", "\\:")
@@ -1196,15 +1182,25 @@ def composite_video(
 
     if not broll_clips:
         # Simple: talking head + subtitles only
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", talking_head_path,
-            "-vf", sub_filter,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-            "-c:a", "aac", "-b:a", "128k",
-            output_path,
-        ]
-        subprocess.run(cmd, check=True)
+        _run_ffmpeg(
+            [
+                "-i",
+                talking_head_path,
+                "-vf",
+                sub_filter,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "22",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                output_path,
+            ]
+        )
         print(f"[SaaSShorts] ✅ Final video (simple): {output_path}")
         return output_path
 
@@ -1219,7 +1215,7 @@ def composite_video(
         print(f"[SaaSShorts] B-roll {i} actual duration: {broll_durations[i]:.1f}s")
 
     # Build segment list — limit b-roll segments to actual clip duration
-    segments = []
+    segments: list[dict] = []
     prev_end = 0.0
 
     for i, clip in enumerate(sorted_broll):
@@ -1231,13 +1227,15 @@ def composite_video(
         if prev_end < bstart:
             segments.append({"type": "th", "start": prev_end, "end": bstart})
 
-        segments.append({
-            "type": "broll",
-            "index": i,
-            "start": bstart,
-            "end": bend,
-            "duration": bend - bstart,
-        })
+        segments.append(
+            {
+                "type": "broll",
+                "index": i,
+                "start": bstart,
+                "end": bend,
+                "duration": bend - bstart,
+            }
+        )
         prev_end = bend
 
     if prev_end < th_duration:
@@ -1259,43 +1257,43 @@ def composite_video(
             filter_parts.append(
                 f"[0:v]trim=start={seg['start']:.3f}:end={seg['end']:.3f},setpts=PTS-STARTPTS,{norm}[tv{j}]"
             )
-            filter_parts.append(
-                f"[0:a]atrim=start={seg['start']:.3f}:end={seg['end']:.3f},asetpts=PTS-STARTPTS[ta{j}]"
-            )
+            filter_parts.append(f"[0:a]atrim=start={seg['start']:.3f}:end={seg['end']:.3f},asetpts=PTS-STARTPTS[ta{j}]")
             concat_parts.append(f"[tv{j}][ta{j}]")
         else:
             idx = seg["index"] + 1
             dur = seg["duration"]
-            filter_parts.append(
-                f"[{idx}:v]trim=start=0:end={dur:.3f},setpts=PTS-STARTPTS,{norm}[bv{j}]"
-            )
-            filter_parts.append(
-                f"[0:a]atrim=start={seg['start']:.3f}:end={seg['end']:.3f},asetpts=PTS-STARTPTS[ba{j}]"
-            )
+            filter_parts.append(f"[{idx}:v]trim=start=0:end={dur:.3f},setpts=PTS-STARTPTS,{norm}[bv{j}]")
+            filter_parts.append(f"[0:a]atrim=start={seg['start']:.3f}:end={seg['end']:.3f},asetpts=PTS-STARTPTS[ba{j}]")
             concat_parts.append(f"[bv{j}][ba{j}]")
 
     n = len(segments)
-    filter_parts.append(
-        f"{''.join(concat_parts)}concat=n={n}:v=1:a=1[outv][outa]"
-    )
-    filter_parts.append(
-        f"[outv]{sub_filter}[finalv]"
-    )
+    filter_parts.append(f"{''.join(concat_parts)}concat=n={n}:v=1:a=1[outv][outa]")
+    filter_parts.append(f"[outv]{sub_filter}[finalv]")
 
     filter_str = ";".join(filter_parts)
 
-    cmd = [
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", filter_str,
-        "-map", "[finalv]",
-        "-map", "[outa]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k",
-        output_path,
-    ]
-
-    subprocess.run(cmd, check=True)
+    _run_ffmpeg(
+        [
+            *inputs,
+            "-filter_complex",
+            filter_str,
+            "-map",
+            "[finalv]",
+            "-map",
+            "[outa]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "22",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            output_path,
+        ]
+    )
     print(f"[SaaSShorts] ✅ Final video (composite): {output_path}")
     return output_path
 
@@ -1303,6 +1301,7 @@ def composite_video(
 # ═══════════════════════════════════════════════════════════════════════
 # Orchestrator: Full Pipeline
 # ═══════════════════════════════════════════════════════════════════════
+
 
 def generate_full_video(
     script: dict,
@@ -1331,8 +1330,10 @@ def generate_full_video(
 
     fal_key = config["fal_key"]
     elevenlabs_key = config["elevenlabs_key"]
-    voice_id = config.get("voice_id", "21m00Tcm4TlvDq8ikWAM")
-    actor_desc = config.get("actor_description") or script.get("actor_description", "a young professional in their late 20s, wearing a casual modern outfit, clean background")
+    voice_id = config.get("voice_id") or DEFAULT_VOICE_ID
+    actor_desc = config.get("actor_description") or script.get(
+        "actor_description", "a young professional in their late 20s, wearing a casual modern outfit, clean background"
+    )
 
     title_slug = re.sub(r"[^a-z0-9]+", "_", script.get("title", "video").lower())[:30]
 
@@ -1345,9 +1346,7 @@ def generate_full_video(
 
     full_narration = script.get("full_narration", "")
     if not full_narration:
-        full_narration = " ".join(
-            seg.get("narration", "") for seg in script.get("segments", [])
-        )
+        full_narration = " ".join(seg.get("narration", "") for seg in script.get("segments", []))
 
     def _exists(path):
         return os.path.exists(path) and os.path.getsize(path) > 0
@@ -1356,7 +1355,6 @@ def generate_full_video(
     # If user pre-selected an actor image, copy it
     selected_actor = config.get("selected_actor_path")
     if selected_actor and os.path.exists(selected_actor) and not _exists(actor_img):
-        import shutil
         shutil.copy2(selected_actor, actor_img)
         log("[1/6] Using pre-selected actor image.")
 
@@ -1373,9 +1371,11 @@ def generate_full_video(
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             future_img = executor.submit(generate_actor_image, actor_desc, fal_key, actor_img) if need_img else None
-            future_voice = executor.submit(
-                generate_voiceover, full_narration, elevenlabs_key, audio_path, voice_id
-            ) if need_voice else None
+            future_voice = (
+                executor.submit(generate_voiceover, full_narration, elevenlabs_key, audio_path, voice_id)
+                if need_voice
+                else None
+            )
 
             if future_img:
                 actor_img = future_img.result()
@@ -1402,8 +1402,7 @@ def generate_full_video(
 
     # ── Step 4: Generate b-roll clips ──
     broll_segments = [
-        seg for seg in script.get("segments", [])
-        if seg.get("broll_prompt") and seg.get("visual") == "broll"
+        seg for seg in script.get("segments", []) if seg.get("broll_prompt") and seg.get("visual") == "broll"
     ]
 
     broll_clips = []
@@ -1413,34 +1412,36 @@ def generate_full_video(
         for i, seg in enumerate(broll_segments):
             broll_path = os.path.join(output_dir, f"{title_slug}_broll_{i}.mp4")
             if _exists(broll_path):
-                broll_clips.append({
-                    "path": broll_path,
-                    "start": seg["start"],
-                    "end": seg["end"],
-                })
+                broll_clips.append(
+                    {
+                        "path": broll_path,
+                        "start": seg["start"],
+                        "end": seg["end"],
+                    }
+                )
                 log(f"  ✅ B-roll {i} cached, skipping.")
             else:
-                broll_to_generate.append((i, seg, broll_path))
+                broll_to_generate.append((seg, broll_path))
 
         if broll_to_generate:
             log(f"[4/6] Generating {len(broll_to_generate)} b-roll clips...")
             with ThreadPoolExecutor(max_workers=3) as executor:
                 futures = {}
-                for i, seg, broll_path in broll_to_generate:
-                    future = executor.submit(
-                        generate_broll, seg["broll_prompt"], fal_key, broll_path
-                    )
-                    futures[future] = {"seg": seg, "path": broll_path}
+                for seg, broll_path in broll_to_generate:
+                    future = executor.submit(generate_broll, seg["broll_prompt"], fal_key, broll_path)
+                    futures[future] = seg
 
                 for future in as_completed(futures):
-                    info = futures[future]
+                    seg = futures[future]
                     try:
                         path = future.result()
-                        broll_clips.append({
-                            "path": path,
-                            "start": info["seg"]["start"],
-                            "end": info["seg"]["end"],
-                        })
+                        broll_clips.append(
+                            {
+                                "path": path,
+                                "start": seg["start"],
+                                "end": seg["end"],
+                            }
+                        )
                         log(f"  ✅ B-roll clip ready: {os.path.basename(path)}")
                     except Exception as e:
                         log(f"  ⚠️ B-roll failed (skipping): {e}")
@@ -1451,7 +1452,7 @@ def generate_full_video(
 
     # ── Step 5: Generate subtitles (from actual audio, not script text) ──
     log("[5/6] Transcribing audio and generating TikTok-style subtitles...")
-    generate_tiktok_subs(audio_path, srt_path, max_words=2)
+    generate_tiktok_subs(audio_path, srt_path, max_words=2, language="he" if _is_hebrew(full_narration) else None)
 
     # ── Step 6: Composite final video ──
     log("[6/6] Compositing final video with FFmpeg...")

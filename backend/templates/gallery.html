@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>גלריית סרטונים | Hebrew Shorts</title>
+<meta name="description" content="סרטונים שיווקיים קצרים עם שחקנים מבוססי AI">
+<meta property="og:type" content="website">
+<meta property="og:title" content="גלריית סרטונים | Hebrew Shorts">
+<meta property="og:description" content="סרטונים שיווקיים קצרים עם שחקנים מבוססי AI">
+<meta property="og:image" content="{{ videos[0].actor_url if videos }}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="גלריית סרטונים | Hebrew Shorts">
+<meta name="twitter:image" content="{{ videos[0].actor_url if videos }}">
+<script type="application/ld+json">{{ schema | tojson }}</script>
+<style>
+  body{margin:0;background:#0d0d1a;color:#fff;font-family:system-ui,sans-serif;}
+  h1{text-align:center;padding:32px 0 16px;font-size:28px;}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px;padding:16px 24px 48px;max-width:1400px;margin:0 auto;}
+  .card{display:block;text-decoration:none;color:inherit;background:#1a1a2e;border-radius:12px;overflow:hidden;}
+  .card video{width:100%;aspect-ratio:9/16;object-fit:cover;display:block;}
+  .meta{padding:12px;}
+  .title{font-weight:600;font-size:14px;margin-bottom:4px;}
+  .product{font-size:12px;color:#888;}
+  .empty{text-align:center;color:#888;}
+</style>
+</head>
+<body>
+<h1>גלריית סרטונים</h1>
+<div class="grid">
+{% for v in videos %}
+  <a class="card" href="/gallery/{{ v.video_id }}">
+    <video src="{{ v.video_url }}" poster="{{ v.actor_url }}" muted loop preload="none"
+      onmouseenter="this.play()" onmouseleave="this.pause();this.currentTime=0"></video>
+    <div class="meta">
+      <div class="title">{{ v.title }}</div>
+      <div class="product">{{ v.product_name }}</div>
+    </div>
+  </a>
+{% else %}
+  <p class="empty">אין סרטונים עדיין</p>
+{% endfor %}
+</div>
+</body>
+</html>
