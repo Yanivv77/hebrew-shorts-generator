@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Drives the real app the way a user does. Every command prints one JSON object. See --help.
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
@@ -15,6 +15,7 @@ const EVIDENCE = path.join(REPO, '.verify')
 const PORT = process.env.SHORTS_VERIFY_PORT ?? '8017'
 const URL_BASE = `http://127.0.0.1:${PORT}`
 const BROWSER_STATE = path.join(EVIDENCE, `browser-${PORT}.json`)
+const BROWSER_LOG = path.join(EVIDENCE, `browser-${PORT}.log`)
 
 const HELP = `Usage: node .claude/skills/verify-shorts/control.mjs <command>
 
@@ -87,22 +88,25 @@ async function freePort() {
 async function startBrowser() {
   const port = await freePort()
   const profile = mkdtempSync(path.join(tmpdir(), 'shorts-verify-'))
+  mkdirSync(EVIDENCE, { recursive: true })
+  const errorLog = openSync(BROWSER_LOG, 'w')
   const child = spawn(
     browserPath(loadPlaywright()),
     ['--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--no-first-run', '--window-size=1280,900', 'about:blank'],
-    { detached: true, stdio: 'ignore' },
+    { detached: true, stdio: ['ignore', 'ignore', errorLog] },
   )
+  closeSync(errorLog)
   child.unref()
   // Playwright hangs attaching to a tab that was launched straight onto a URL, so 'up' navigates afterwards.
   const endpoint = `http://127.0.0.1:${port}`
-  mkdirSync(EVIDENCE, { recursive: true })
   writeFileSync(BROWSER_STATE, JSON.stringify({ endpoint, pid: child.pid }))
   for (let attempt = 0; attempt < 100; attempt++) {
     const ready = await fetch(`${endpoint}/json/version`).then(r => r.ok, () => false)
     if (ready) return
+    if (child.exitCode !== null || child.signalCode !== null) break
     await sleep(200)
   }
-  throw new UserError(`Browser did not open its debugging port within 20s. Run 'down', then 'up'.`)
+  throw new UserError(`Browser did not open its debugging port. Run 'down', then 'up'. It said:\n${readFileSync(BROWSER_LOG, 'utf8').slice(-3000)}`)
 }
 
 async function withPage(action) {
