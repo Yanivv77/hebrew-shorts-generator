@@ -1,10 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
-import { generateVideo, getJobStatus } from '../../lib/api'
+import { type GeneratePayload, generateVideo, getJobStatus, type JobResult, type JobStatus, type Script } from '../../lib/api'
 import { useApiKeys } from '../../hooks/useApiKeys'
+import { errorMessage } from '../../lib/errors'
 import Spinner from '../shared/Spinner'
 
+const DEFAULT_VOICE = 'pFZP5JQG7iQjIQuC4Bku'
 const VOICES = [
-  { id: 'pFZP5JQG7iQjIQuC4Bku', name: 'Lily', language: 'he' },
+  { id: DEFAULT_VOICE, name: 'Lily', language: 'he' },
   { id: 'TX3LPaxmHKxFdv7VOQHJ', name: 'Liam', language: 'he' },
   { id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah', language: 'he' },
   { id: '21m00Tcm4TlvDq8ikWAM', name: 'Rachel', language: 'multi' },
@@ -13,23 +15,28 @@ const VOICES = [
   { id: 'TxGEqnHWrfWFTfGW9XjX', name: 'Josh', language: 'multi' },
 ]
 
-const MODES = [
+const MODES: { value: GeneratePayload['video_mode']; label: string; cost: string }[] = [
   { value: 'lowcost', label: 'חסכוני', cost: '~$0.40' },
   { value: 'premium', label: 'פרמיום', cost: '~$1.70' },
 ]
 
-export default function GenerateStep({ scripts, selectedScript, actorImageUrl, onComplete }) {
-  const { keys } = useApiKeys()
-  const [voiceId, setVoiceId] = useState(VOICES[0].id)
-  const [videoMode, setVideoMode] = useState('lowcost')
+type Props = {
+  scripts: Script[]
+  selectedScript: Script
+  actorImageUrl: string
+  onComplete: (result: JobResult) => void
+}
+
+export default function GenerateStep({ scripts, selectedScript, actorImageUrl, onComplete }: Props) {
+  const keys = useApiKeys()
+  const [voiceId, setVoiceId] = useState(DEFAULT_VOICE)
+  const [videoMode, setVideoMode] = useState<GeneratePayload['video_mode']>('lowcost')
   const [loading, setLoading] = useState(false)
-  const [logs, setLogs] = useState([])
-  const [, setStatus] = useState(null)
-  const [jobId, setJobId] = useState(null)
-  const [error, setError] = useState(null)
-  const [result, setResult] = useState(null)
-  const logsEndRef = useRef(null)
-  const pollRef = useRef(null)
+  const [logs, setLogs] = useState<JobStatus['logs']>([])
+  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<JobResult | null>(null)
+  const logsEndRef = useRef<HTMLDivElement>(null)
+  const pollRef = useRef<ReturnType<typeof setInterval>>(undefined)
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -41,28 +48,21 @@ export default function GenerateStep({ scripts, selectedScript, actorImageUrl, o
     setError(null)
     setLoading(true)
     setLogs([])
-    setStatus('queued')
-
-    const scriptIndex = scripts.indexOf(selectedScript)
 
     try {
       const res = await generateVideo({
-        script_index: scriptIndex >= 0 ? scriptIndex : 0,
+        script_index: scripts.indexOf(selectedScript),
         scripts,
         actor_image_url: actorImageUrl,
         voice_id: voiceId,
         video_mode: videoMode,
-        product_name: selectedScript?.title || '',
+        product_name: selectedScript.title ?? '',
       }, keys)
-
-      const id = res.job_id
-      setJobId(id)
 
       pollRef.current = setInterval(async () => {
         try {
-          const job = await getJobStatus(id)
-          setLogs(job.logs || [])
-          setStatus(job.status)
+          const job = await getJobStatus(res.job_id)
+          setLogs(job.logs)
           if (job.status === 'completed' || job.status === 'failed') {
             clearInterval(pollRef.current)
             setLoading(false)
@@ -75,12 +75,12 @@ export default function GenerateStep({ scripts, selectedScript, actorImageUrl, o
         } catch (e) {
           clearInterval(pollRef.current)
           setLoading(false)
-          setError(e.message)
+          setError(errorMessage(e))
         }
       }, 2000)
     } catch (e) {
       setLoading(false)
-      setError(e.message)
+      setError(errorMessage(e))
     }
   }
 
@@ -96,9 +96,10 @@ export default function GenerateStep({ scripts, selectedScript, actorImageUrl, o
       <div>
         <p className="text-xs text-zinc-400 mb-2">קול</p>
         <select
+          aria-label="קול"
           value={voiceId}
           onChange={e => setVoiceId(e.target.value)}
-          className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-2.5 text-white text-sm focus:outline-none focus:border-indigo-500 appearance-none"
+          className="w-full rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-2.5 text-white text-sm focus:outline-hidden focus:border-indigo-500 appearance-none"
         >
           <optgroup label="עברית">
             {VOICES.filter(v => v.language === 'he').map(v => (
@@ -132,7 +133,7 @@ export default function GenerateStep({ scripts, selectedScript, actorImageUrl, o
           ))}
         </div>
         <p className="mt-2 text-xs text-zinc-500">
-          עלות משוערת: <span className="text-zinc-300">{selectedMode.cost}</span>
+          עלות משוערת: <span className="text-zinc-300">{selectedMode?.cost}</span>
         </p>
       </div>
 
@@ -176,7 +177,7 @@ export default function GenerateStep({ scripts, selectedScript, actorImageUrl, o
             className="w-full rounded-xl border border-zinc-800"
           />
           <button
-            onClick={() => onComplete(jobId, result)}
+            onClick={() => onComplete(result)}
             className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors"
           >
             המשך לשיתוף

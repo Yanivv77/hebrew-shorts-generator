@@ -1,4 +1,6 @@
-export default function VideoCard({ video, onClick }) {
+import type { GalleryVideo } from '../../lib/api'
+
+export default function VideoCard({ video, onClick }: { video: GalleryVideo; onClick: () => void }) {
   const date = video.created_at
     ? new Date(video.created_at).toLocaleDateString('he-IL', { day: 'numeric', month: 'short', year: 'numeric' })
     : ''

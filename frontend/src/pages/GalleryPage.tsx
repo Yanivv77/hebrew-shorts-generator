@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Helmet } from 'react-helmet-async'
-import { getGallery } from '../lib/api'
+import { type GalleryVideo, getGallery } from '../lib/api'
+import { errorMessage } from '../lib/errors'
 import VideoCard from '../components/gallery/VideoCard'
 import VideoModal from '../components/gallery/VideoModal'
 import Spinner from '../components/shared/Spinner'
@@ -8,25 +8,23 @@ import Spinner from '../components/shared/Spinner'
 const PAGE_SIZE = 20
 
 export default function GalleryPage() {
-  const [videos, setVideos] = useState([])
+  const [videos, setVideos] = useState<GalleryVideo[]>([])
   const [visible, setVisible] = useState(PAGE_SIZE)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
-  const [selected, setSelected] = useState(null)
+  const [error, setError] = useState<string | null>(null)
+  const [selected, setSelected] = useState<GalleryVideo | null>(null)
 
   useEffect(() => {
     getGallery()
       .then(setVideos)
-      .catch(e => setError(e.message))
+      .catch(e => setError(errorMessage(e)))
       .finally(() => setLoading(false))
   }, [])
 
   return (
     <>
-      <Helmet>
-        <title>גלריית שורטס בעברית</title>
-        <meta name="description" content="סרטוני UGC קצרים שנוצרו בבינה מלאכותית עבור מוצרי SaaS" />
-      </Helmet>
+      <title>גלריית שורטס בעברית</title>
+      <meta name="description" content="סרטוני UGC קצרים שנוצרו בבינה מלאכותית עבור מוצרי SaaS" />
 
       <div className="max-w-6xl mx-auto px-4 py-8">
         <h1 className="text-2xl font-bold text-white mb-6">גלריה</h1>

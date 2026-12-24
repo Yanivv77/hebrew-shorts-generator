@@ -1,17 +1,15 @@
 import { useState } from 'react'
-import { NavLink } from 'react-router-dom'
+import { NavLink } from 'react-router'
 import { Settings } from 'lucide-react'
 import ApiKeyModal from './shared/ApiKeyModal'
-import { useApiKeys } from '../hooks/useApiKeys'
+
+const linkClass = ({ isActive }: { isActive: boolean }) =>
+  `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+    isActive ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-white'
+  }`
 
 export default function Navbar() {
   const [showKeys, setShowKeys] = useState(false)
-  const { keys, updateKey } = useApiKeys()
-
-  const linkClass = ({ isActive }) =>
-    `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-      isActive ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-white'
-    }`
 
   return (
     <>
@@ -30,7 +28,7 @@ export default function Navbar() {
         </button>
       </nav>
       {showKeys && (
-        <ApiKeyModal keys={keys} onUpdate={updateKey} onClose={() => setShowKeys(false)} />
+        <ApiKeyModal onClose={() => setShowKeys(false)} />
       )}
     </>
   )
