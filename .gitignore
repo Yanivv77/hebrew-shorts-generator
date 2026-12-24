@@ -45,3 +45,18 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Runtime data
+/output/
+/uploads/
+backend/output/
+backend/uploads/
+backend/static/
+.pytest_cache/
+.ruff_cache/
+
+# Verification evidence
+.verify/
+
+# Claude Code
+.claude/settings.local.json

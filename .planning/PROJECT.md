@@ -48,15 +48,14 @@ A Hebrew-first SaaS for generating Instagram-format short videos. Two flows: **P
 
 ## Context
 
-**Existing codebase (brownfield, but Hebrew-first rewrite of pipelines):**
-- FastAPI backend (`backend/app.py`) with in-process queue worker, two pipelines: `saasshorts.py` (UGC) and `content.py` (philosophical/content).
-- React/Vite frontend with ProductPage (UGC wizard), ContentPage (content wizard), GalleryPage.
+**Existing codebase (December 2026):**
+- FastAPI backend (`backend/app.py`) with an in-process job queue and one pipeline, `saasshorts.py` (Flow A). Flow B has no code yet.
+- React/Vite frontend with `CreatorPage` (the Flow A wizard) and `GalleryPage`.
 - S3 (private + public buckets) with local-filesystem fallback for dev.
-- Codebase map already exists in `.planning/codebase/` (ARCHITECTURE.md, STACK.md, CONVENTIONS.md, CONCERNS.md, STRUCTURE.md, INTEGRATIONS.md, TESTING.md).
-- Reference pipeline lives at `/Users/yaniv/hebrew-shorts-generator/openshorts` (OpenShorts — the project this was forked from in concept).
+- Forked in concept from OpenShorts.
 
 **Prior work to preserve as scaffold (not auto-Validated):**
-- Queue architecture (`process_job_queue` + semaphore in `app.py`) — keep
+- Queue architecture (`job_worker` tasks in `app.py`) — keep
 - S3 + local fallback uploader — keep
 - BYO-keys via custom HTTP headers — keep
 - FFmpeg composite + Ken Burns logic — keep, refine for Hebrew

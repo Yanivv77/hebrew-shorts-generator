@@ -1,0 +1,44 @@
+[project]
+name = "hebrew-shorts-backend"
+version = "1.0.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "av<19", # faster-whisper 1.2.1 passes an argument PyAV 19 removed
+    "beautifulsoup4>=4.15.0",
+    "boto3>=1.45.8",
+    "fastapi>=0.168.4",
+    "faster-whisper>=1.2.1",
+    "google-genai>=3.12.0",
+    "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "pillow>=13.0.0",
+    "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.37",
+    "slowapi>=0.1.10",
+    "uvicorn>=0.58.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=9.2.0", "ruff>=0.17.8", "ty>=1.5.0"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC", "SIM", "RUF"]
+ignore = [
+    "E501",   # prompts are long prose
+    "RUF001", # Hebrew text and typographic characters are intentional
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.File", "fastapi.Header"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

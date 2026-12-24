@@ -9,11 +9,10 @@ All functions are no-ops (return None/[]) when AWS_ACCESS_KEY_ID is not set,
 allowing fully local development without S3 credentials.
 """
 
-import os
 import json
 import logging
+import os
 import time as time_module
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,7 @@ def _s3_client():
         return None
     import boto3
     from botocore.config import Config
+
     return boto3.client(
         "s3",
         aws_access_key_id=access_key,
@@ -54,7 +54,7 @@ def _cdn_url(bucket: str, key: str) -> str:
 # ── Public API ────────────────────────────────────────────────────────
 
 
-def upload_clip(job_id: str, file_path: str) -> Optional[str]:
+def upload_clip(job_id: str, file_path: str) -> str | None:
     """
     Upload a generated clip to the private bucket.
     Returns a 2-hour presigned URL, or None if S3 unavailable.
@@ -69,9 +69,7 @@ def upload_clip(job_id: str, file_path: str) -> Optional[str]:
 
     try:
         client.upload_file(file_path, bucket, s3_key, ExtraArgs={"ContentType": "video/mp4"})
-        url = client.generate_presigned_url(
-            "get_object", Params={"Bucket": bucket, "Key": s3_key}, ExpiresIn=7200
-        )
+        url = client.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": s3_key}, ExpiresIn=7200)
         logger.info(f"Uploaded clip: {s3_key}")
         return url
     except Exception as e:
@@ -79,7 +77,7 @@ def upload_clip(job_id: str, file_path: str) -> Optional[str]:
         return None
 
 
-def upload_to_gallery(video_path: str, meta: dict, video_id: str = None) -> Optional[dict]:
+def upload_to_gallery(video_path: str, meta: dict, video_id: str | None = None) -> dict | None:
     """
     Upload a UGC video + metadata to the public gallery bucket.
     Returns {"video_url", "video_id", "metadata_url"} CDN URLs, or None.
@@ -89,8 +87,8 @@ def upload_to_gallery(video_path: str, meta: dict, video_id: str = None) -> Opti
     if not client:
         return None
 
-    import uuid
     import datetime
+    import uuid
 
     if not video_id:
         video_id = str(uuid.uuid4())[:8]
@@ -114,14 +112,17 @@ def upload_to_gallery(video_path: str, meta: dict, video_id: str = None) -> Opti
             meta["actor_url"] = results["actor_url"]
 
         # Write metadata JSON
-        meta.update({
-            "video_id": video_id,
-            "video_url": results.get("video_url", ""),
-            "created_at": datetime.datetime.utcnow().isoformat() + "Z",
-        })
+        meta.update(
+            {
+                "video_id": video_id,
+                "video_url": results.get("video_url", ""),
+                "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
+            }
+        )
         meta_key = f"videos/{video_id}/metadata.json"
         client.put_object(
-            Bucket=bucket, Key=meta_key,
+            Bucket=bucket,
+            Key=meta_key,
             Body=json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
             ContentType="application/json",
         )
@@ -138,7 +139,7 @@ def upload_to_gallery(video_path: str, meta: dict, video_id: str = None) -> Opti
         return None
 
 
-def upload_actor(image_path: str, description: str = "") -> Optional[str]:
+def upload_actor(image_path: str, description: str = "") -> str | None:
     """
     Upload an actor portrait image to the public avatars gallery.
     Returns the public CDN URL, or None if S3 unavailable.
@@ -147,8 +148,8 @@ def upload_actor(image_path: str, description: str = "") -> Optional[str]:
     if not client:
         return None
 
-    import uuid
     import datetime
+    import uuid
 
     bucket = _public_bucket()
     name, ext = os.path.splitext(os.path.basename(image_path))
@@ -164,12 +165,16 @@ def upload_actor(image_path: str, description: str = "") -> Optional[str]:
         if description:
             meta_key = s3_key.rsplit(".", 1)[0] + ".json"
             client.put_object(
-                Bucket=bucket, Key=meta_key,
-                Body=json.dumps({
-                    "description": description,
-                    "url": public_url,
-                    "created_at": datetime.datetime.utcnow().isoformat() + "Z",
-                }, ensure_ascii=False).encode("utf-8"),
+                Bucket=bucket,
+                Key=meta_key,
+                Body=json.dumps(
+                    {
+                        "description": description,
+                        "url": public_url,
+                        "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
                 ContentType="application/json",
             )
 
@@ -189,9 +194,8 @@ def list_gallery(limit: int = 50, force_refresh: bool = False) -> list:
     global _gallery_cache
 
     now = time_module.time()
-    if not force_refresh and _gallery_cache["data"] is not None:
-        if now - _gallery_cache["ts"] < CACHE_TTL:
-            return _gallery_cache["data"][:limit]
+    if not force_refresh and _gallery_cache["data"] is not None and now - _gallery_cache["ts"] < CACHE_TTL:
+        return _gallery_cache["data"][:limit]
 
     client = _s3_client()
     if not client:

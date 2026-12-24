@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ video.title }} | Hebrew Shorts</title>
+<meta name="description" content="{{ video.description }}">
+<meta property="og:type" content="video.other">
+<meta property="og:title" content="{{ video.title }}">
+<meta property="og:description" content="{{ video.description }}">
+<meta property="og:image" content="{{ video.actor_url }}">
+<meta property="og:video" content="{{ video.video_url }}">
+<meta property="og:video:type" content="video/mp4">
+<meta name="twitter:card" content="player">
+<meta name="twitter:title" content="{{ video.title }}">
+<meta name="twitter:image" content="{{ video.actor_url }}">
+<meta name="twitter:player" content="{{ video.video_url }}">
+<script type="application/ld+json">{{ schema | tojson }}</script>
+<style>
+  body{margin:0;background:#0d0d1a;color:#fff;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:32px 16px;}
+  video{max-width:360px;width:100%;border-radius:16px;}
+  h1{margin:24px 0 8px;font-size:22px;text-align:center;}
+  p{color:#aaa;text-align:center;max-width:400px;}
+  .back{color:#888;text-decoration:none;margin-bottom:24px;display:block;}
+</style>
+</head>
+<body>
+<a class="back" href="/gallery">← חזרה לגלריה</a>
+<video src="{{ video.video_url }}" poster="{{ video.actor_url }}" autoplay loop playsinline controls></video>
+<h1>{{ video.title }}</h1>
+<p>{{ video.product_name }}</p>
+<p>{{ video.description }}</p>
+</body>
+</html>
