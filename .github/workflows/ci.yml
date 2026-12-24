@@ -63,5 +63,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: verification-evidence
-          path: .verify/*.png
+          path: |
+            .verify/*.png
+            .verify/*.mp4
           include-hidden-files: true

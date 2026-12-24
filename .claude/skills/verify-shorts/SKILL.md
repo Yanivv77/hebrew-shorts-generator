@@ -44,6 +44,7 @@ Files go to `.verify/` (ignored by git) and survive `down`.
 
 - UI: `screenshot <name>` plus `snapshot` for the ARIA tree.
 - Rendering: `frame <video_url> <seconds> <name>`. Open the image. A completed job does not prove the Hebrew is readable or in the right order.
+- Motion and sound: `save <video_url> <name>` copies the finished MP4. The journey saves `create-video.mp4`.
 - Provider calls: `requests` shows what the app sent, including model IDs and Hebrew text.
 
 The stub proves our side of each provider contract. It does not prove that a real provider accepts the request or that a voice sounds native. Say so when a change touches a model ID or a request body.
@@ -54,4 +55,4 @@ The stub proves our side of each provider contract. It does not prove that a rea
 node .claude/skills/verify-shorts/control.mjs down
 ```
 
-Stops only the containers and browser that `up` started. The downloaded Whisper models stay in the `shorts-verify_whisper-models` volume.
+Stops only the containers and browser that `up` started. `down --dry-run` lists them first. The downloaded Whisper models stay in the `shorts-verify_whisper-models` volume.
